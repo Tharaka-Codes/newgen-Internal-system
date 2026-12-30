@@ -1,10 +1,11 @@
 import { NextResponse } from 'next/server';
 import connectDB from '@/lib/db/mongoose';
-import { User, LoyaltyLedger, ClaimRequest, CallRecord, CreditPoint } from '@/lib/db/models';
+import { User, LoyaltyLedger, ClaimRequest, CallRecord, CreditPoint, Student } from '@/lib/db/models';
 import { requireAdmin } from '@/lib/auth/permissions';
 import { UpdateUserSchema } from '@/lib/validations/user';
 import { writeAuditLog, extractRequestMeta } from '@/lib/services/audit.service';
 import { grantPermissions, revokePermissions, setPermissions } from '@/lib/services/permission.service';
+import { resolvePeriodBoundsFromParams } from '@/lib/utils/period';
 import bcrypt from 'bcryptjs';
 
 export async function GET(request: Request, context: { params: Promise<{ id: string }> }) {
@@ -12,6 +13,9 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
     const { id } = await context.params;
     await requireAdmin();
     await connectDB();
+
+    const { searchParams } = new URL(request.url);
+    const { period, bounds, allBounds } = resolvePeriodBoundsFromParams(searchParams);
 
     const user = await User.findById(id)
       .select('-passwordHash -resetPasswordToken -resetPasswordExpires -sessions')
@@ -23,12 +27,18 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
 
     if (user.role === 'agent') {
       const objId = user._id;
+      const callPeriodQuery: Record<string, unknown> = { agent: objId };
+      if (bounds) {
+        callPeriodQuery.createdAt = { $gte: bounds.start, $lte: bounds.end };
+      }
+
       const [
         balanceAgg,
         pendingClaimsAgg,
-        callRecordsCount,
+        lifetimeCallRecordsCount,
+        periodCallRecordsCount,
         callOutcomesAgg,
-        successStudentIds,
+        successAgg,
         recentLedger,
         recentClaims,
       ] = await Promise.all([
@@ -52,11 +62,101 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
           { $group: { _id: null, totalPending: { $sum: '$requestedAmount' } } },
         ]),
         CallRecord.countDocuments({ agent: objId }),
+        bounds ? CallRecord.countDocuments(callPeriodQuery) : Promise.resolve<number | null>(null),
         CallRecord.aggregate([
-          { $match: { agent: objId } },
+          { $match: callPeriodQuery },
           { $group: { _id: '$outcome', count: { $sum: 1 } } },
         ]),
-        CreditPoint.distinct('referenceId', { agent: objId, source: 'registration_match' }),
+        CreditPoint.aggregate([
+          { $match: { agent: objId, source: 'registration_match' } },
+          {
+            $lookup: {
+              from: Student.collection.name,
+              localField: 'referenceId',
+              foreignField: '_id',
+              as: 'studentDoc',
+            },
+          },
+          {
+            $addFields: {
+              effectiveDate: {
+                $ifNull: [{ $arrayElemAt: ['$studentDoc.registrationDate', 0] }, '$createdAt'],
+              },
+            },
+          },
+          {
+            $group: {
+              _id: '$referenceId',
+              effectiveDate: { $max: '$effectiveDate' },
+            },
+          },
+          {
+            $group: {
+              _id: null,
+              all: { $sum: 1 },
+              daily: {
+                $sum: {
+                  $cond: [
+                    {
+                      $and: [
+                        { $gte: ['$effectiveDate', allBounds.daily.start] },
+                        { $lte: ['$effectiveDate', allBounds.daily.end] },
+                      ],
+                    },
+                    1,
+                    0,
+                  ],
+                },
+              },
+              weekly: {
+                $sum: {
+                  $cond: [
+                    {
+                      $and: [
+                        { $gte: ['$effectiveDate', allBounds.weekly.start] },
+                        { $lte: ['$effectiveDate', allBounds.weekly.end] },
+                      ],
+                    },
+                    1,
+                    0,
+                  ],
+                },
+              },
+              monthly: {
+                $sum: {
+                  $cond: [
+                    {
+                      $and: [
+                        { $gte: ['$effectiveDate', allBounds.monthly.start] },
+                        { $lte: ['$effectiveDate', allBounds.monthly.end] },
+                      ],
+                    },
+                    1,
+                    0,
+                  ],
+                },
+              },
+              ...(bounds
+                ? {
+                    selected: {
+                      $sum: {
+                        $cond: [
+                          {
+                            $and: [
+                              { $gte: ['$effectiveDate', bounds.start] },
+                              { $lte: ['$effectiveDate', bounds.end] },
+                            ],
+                          },
+                          1,
+                          0,
+                        ],
+                      },
+                    },
+                  }
+                : {}),
+            },
+          },
+        ]),
         LoyaltyLedger.find({ agent: objId })
           .sort({ createdAt: -1 })
           .limit(10)
@@ -70,14 +170,23 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
 
       const bal = balanceAgg[0] || { balance: 0, totalEarned: 0, totalPaid: 0 };
       const pendingClaimAmount = pendingClaimsAgg[0]?.totalPending ?? 0;
-      const successCallsCount = (successStudentIds as any[]).length;
+      const successBreakdown = successAgg[0] || { all: 0, daily: 0, weekly: 0, monthly: 0 };
+      const activeTotalCalls = bounds ? (periodCallRecordsCount ?? 0) : lifetimeCallRecordsCount;
+      const successCallsCount = bounds ? (successBreakdown.selected ?? 0) : successBreakdown.all;
 
-      const rate = callRecordsCount > 0 ? (successCallsCount / callRecordsCount) * 100 : 0;
-      const conversionRate = rate < 1 && rate > 0 ? Number(rate.toFixed(1)) : Math.round(rate);
+      const rawRate = activeTotalCalls > 0 ? Math.min(100, (successCallsCount / activeTotalCalls) * 100) : 0;
+      const conversionRate = rawRate < 1 && rawRate > 0 ? Number(rawRate.toFixed(1)) : Math.round(rawRate);
 
       const callStats = {
-        total: callRecordsCount,
+        period,
+        total: activeTotalCalls,
         successCalls: successCallsCount,
+        successCallsByPeriod: {
+          all: successBreakdown.all ?? 0,
+          daily: successBreakdown.daily ?? 0,
+          weekly: successBreakdown.weekly ?? 0,
+          monthly: successBreakdown.monthly ?? 0,
+        },
         interested: 0,
         callBackLater: 0,
         notInterested: 0,
@@ -100,7 +209,7 @@ export async function GET(request: Request, context: { params: Promise<{ id: str
           totalEarned: bal.totalEarned ?? 0,
           totalPaid: bal.totalPaid ?? 0,
           pendingClaimAmount,
-          callRecordsCount,
+          callRecordsCount: lifetimeCallRecordsCount,
           callStats,
           recentLedger,
           recentClaims,

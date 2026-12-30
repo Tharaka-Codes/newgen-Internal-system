@@ -6,6 +6,7 @@ import { CreateCallRecordSchema } from '@/lib/validations/call-record';
 import { createCallRecord } from '@/lib/services/callRecord.service';
 import { writeAuditLog, extractRequestMeta } from '@/lib/services/audit.service';
 import { Permission } from '@/lib/types';
+import { resolvePeriodBoundsFromParams } from '@/lib/utils/period';
 
 export async function GET(request: Request) {
   try {
@@ -39,6 +40,13 @@ export async function GET(request: Request) {
 
     if (search) {
       query.mobileNumber = { $regex: search, $options: 'i' };
+    }
+
+    if (searchParams.has('period') || (searchParams.has('startDate') && searchParams.has('endDate'))) {
+      const { bounds } = resolvePeriodBoundsFromParams(searchParams);
+      if (bounds) {
+        query.createdAt = { $gte: bounds.start, $lte: bounds.end };
+      }
     }
 
     const [records, total] = await Promise.all([

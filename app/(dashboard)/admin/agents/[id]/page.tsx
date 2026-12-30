@@ -1,7 +1,6 @@
 'use client';
 
-import { useState, useEffect, useCallback, use } from 'react';
-import Link from 'next/link';
+import { useState, useEffect, useCallback, useMemo, use } from 'react';
 import { useRouter } from 'next/navigation';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
@@ -21,13 +20,21 @@ import {
   Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle,
 } from '@/components/ui/dialog';
 import {
-  ArrowLeft, Headphones, PhoneCall, CheckCircle2, Clock,
+  ArrowLeft, Headphones, PhoneCall, CheckCircle2,
   Wallet, ArrowUpRight, ArrowDownLeft, Shield, Search,
-  Check, AlertCircle, FileText,
+  Check, AlertCircle, FileText, CalendarDays, Award,
+  ChevronLeft, ChevronRight, RotateCcw,
 } from 'lucide-react';
-import { format, formatDistanceToNow } from 'date-fns';
-import { CALL_OUTCOMES, GRADE_OPTIONS } from '@/lib/types';
+import {
+  format, formatDistanceToNow,
+  startOfDay, endOfDay,
+  startOfWeek, endOfWeek,
+  startOfMonth, endOfMonth,
+  addDays, addWeeks, addMonths,
+} from 'date-fns';
+import { GRADE_OPTIONS } from '@/lib/types';
 import { DataTablePagination } from '@/components/shared/DataTablePagination';
+import type { TimePeriod } from '@/lib/utils/period';
 
 interface AgentProfile {
   _id: string;
@@ -43,14 +50,36 @@ interface AgentProfile {
   pendingClaimAmount: number;
   callRecordsCount: number;
   callStats?: {
+    period?: TimePeriod;
     total: number;
     successCalls: number;
+    successCallsByPeriod?: {
+      all: number;
+      daily: number;
+      weekly: number;
+      monthly: number;
+    };
     interested: number;
     callBackLater: number;
     notInterested: number;
     noAnswer: number;
     conversionRate: number;
   };
+}
+
+interface SuccessCallItem {
+  _id: string;
+  studentId: string;
+  studentName: string;
+  mobileNumber: string;
+  grade: string;
+  medium: 'sinhala' | 'english' | null;
+  pointsAwarded: number;
+  registeredAt: string;
+  callOutcome: string | null;
+  callMonth: string | null;
+  callLoggedAt: string | null;
+  callNotes: string | null;
 }
 
 interface CallRecordItem {
@@ -95,110 +124,314 @@ const OUTCOME_BADGES: Record<string, { label: string; variant: 'default' | 'seco
   no_answer: { label: 'No Answer', variant: 'outline' },
 };
 
+const PERIOD_OPTIONS: Array<{ value: TimePeriod; label: string }> = [
+  { value: 'all', label: 'All Time' },
+  { value: 'daily', label: 'Daily' },
+  { value: 'weekly', label: 'Weekly' },
+  { value: 'monthly', label: 'Monthly' },
+];
+
 export default function AgentDetailsPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params);
   const router = useRouter();
 
   const [agent, setAgent] = useState<AgentProfile | null>(null);
   const [isLoadingProfile, setIsLoadingProfile] = useState(true);
+  const [isUpdatingStats, setIsUpdatingStats] = useState(false);
   const [showPayoutDialog, setShowPayoutDialog] = useState(false);
+
+  // ── Period & Historical Selection State (Default: All Time) ──────────
+  const currentMonthStr = useMemo(() => format(new Date(), 'yyyy-MM'), []);
+  const todayDateStr = useMemo(() => format(new Date(), 'yyyy-MM-dd'), []);
+
+  const [period, setPeriod] = useState<TimePeriod>('all');
+  const [selectedMonth, setSelectedMonth] = useState<string>(() => format(new Date(), 'yyyy-MM'));
+  const [selectedDate, setSelectedDate] = useState<string>(() => format(new Date(), 'yyyy-MM-dd'));
+  const [weekOffset, setWeekOffset] = useState<number>(0);
+  const [activeTab, setActiveTab] = useState<string>('calls');
+
+  // Compute exact local ISO startDate & endDate for selected period + historical selection
+  const activeDateBounds = useMemo<{ startDate: string; endDate: string } | null>(() => {
+    if (period === 'all') return null;
+
+    if (period === 'daily') {
+      const [y, m, d] = selectedDate.split('-').map(Number);
+      const base = y && m && d ? new Date(y, m - 1, d) : new Date();
+      return {
+        startDate: startOfDay(base).toISOString(),
+        endDate: endOfDay(base).toISOString(),
+      };
+    }
+
+    if (period === 'weekly') {
+      const base = addWeeks(new Date(), weekOffset);
+      return {
+        startDate: startOfWeek(base, { weekStartsOn: 1 }).toISOString(),
+        endDate: endOfWeek(base, { weekStartsOn: 1 }).toISOString(),
+      };
+    }
+
+    // monthly
+    const [y, m] = selectedMonth.split('-').map(Number);
+    const base = y && m ? new Date(y, m - 1, 1) : new Date();
+    return {
+      startDate: startOfMonth(base).toISOString(),
+      endDate: endOfMonth(base).toISOString(),
+    };
+  }, [period, selectedDate, weekOffset, selectedMonth]);
 
   // ── Calls Tab State ──────────────────────────────────────────────────
   const [calls, setCalls] = useState<CallRecordItem[]>([]);
-  const [isLoadingCalls, setIsLoadingCalls] = useState(false);
+  const [isLoadingCalls, setIsLoadingCalls] = useState(true);
   const [callSearch, setCallSearch] = useState('');
   const [callOutcome, setCallOutcome] = useState('ALL');
   const [callPage, setCallPage] = useState(1);
   const [callTotalPages, setCallTotalPages] = useState(1);
   const [callTotalCount, setCallTotalCount] = useState(0);
 
+  // ── Success Calls Tab State ──────────────────────────────────────────
+  const [successCallsList, setSuccessCallsList] = useState<SuccessCallItem[]>([]);
+  const [isLoadingSuccessCalls, setIsLoadingSuccessCalls] = useState(true);
+  const [successSearch, setSuccessSearch] = useState('');
+  const [successPage, setSuccessPage] = useState(1);
+  const [successTotalPages, setSuccessTotalPages] = useState(1);
+  const [successTotalCount, setSuccessTotalCount] = useState(0);
+
   // ── Ledger Tab State ─────────────────────────────────────────────────
   const [ledger, setLedger] = useState<LedgerItem[]>([]);
-  const [isLoadingLedger, setIsLoadingLedger] = useState(false);
+  const [isLoadingLedger, setIsLoadingLedger] = useState(true);
   const [ledgerPage, setLedgerPage] = useState(1);
   const [ledgerTotalPages, setLedgerTotalPages] = useState(1);
   const [ledgerTotalCount, setLedgerTotalCount] = useState(0);
 
   // ── Claims Tab State ─────────────────────────────────────────────────
   const [claims, setClaims] = useState<ClaimItem[]>([]);
-  const [isLoadingClaims, setIsLoadingClaims] = useState(false);
+  const [isLoadingClaims, setIsLoadingClaims] = useState(true);
   const [claimPage, setClaimPage] = useState(1);
   const [claimTotalPages, setClaimTotalPages] = useState(1);
   const [claimTotalCount, setClaimTotalCount] = useState(0);
 
-  // Fetch Agent Profile & Overview Stats
-  const fetchProfile = useCallback(async () => {
+  const triggerRangeRefresh = () => {
+    setIsUpdatingStats(true);
+    setIsLoadingCalls(true);
+    setIsLoadingSuccessCalls(true);
+    setCallPage(1);
+    setSuccessPage(1);
+  };
+
+  const handlePeriodChange = (nextPeriod: TimePeriod) => {
+    if (nextPeriod === period) return;
+    triggerRangeRefresh();
+    setPeriod(nextPeriod);
+  };
+
+  const handleMonthChange = (nextMonth: string) => {
+    if (!nextMonth) return;
+    triggerRangeRefresh();
+    setSelectedMonth(nextMonth);
+    if (period !== 'monthly') {
+      setPeriod('monthly');
+    }
+  };
+
+  const stepSelectedMonth = (delta: number) => {
+    const [y, m] = selectedMonth.split('-').map(Number);
+    const base = y && m ? new Date(y, m - 1, 1) : new Date();
+    const nextStr = format(addMonths(base, delta), 'yyyy-MM');
+    if (nextStr > currentMonthStr) return;
+    handleMonthChange(nextStr);
+  };
+
+  const handleDateChange = (nextDate: string) => {
+    if (!nextDate) return;
+    triggerRangeRefresh();
+    setSelectedDate(nextDate);
+    if (period !== 'daily') {
+      setPeriod('daily');
+    }
+  };
+
+  const stepSelectedDate = (delta: number) => {
+    const [y, m, d] = selectedDate.split('-').map(Number);
+    const base = y && m && d ? new Date(y, m - 1, d) : new Date();
+    const nextStr = format(addDays(base, delta), 'yyyy-MM-dd');
+    if (nextStr > todayDateStr) return;
+    handleDateChange(nextStr);
+  };
+
+  const stepSelectedWeek = (delta: number) => {
+    const nextOffset = weekOffset + delta;
+    if (nextOffset > 0) return;
+    triggerRangeRefresh();
+    setWeekOffset(nextOffset);
+    if (period !== 'weekly') {
+      setPeriod('weekly');
+    }
+  };
+
+  // Fetch Agent Profile & Period-Filtered Overview Stats
+  const fetchProfile = useCallback(async (signal?: AbortSignal) => {
     try {
-      const res = await fetch(`/api/users/${id}`);
+      const tzOffset = String(-new Date().getTimezoneOffset());
+      const p = new URLSearchParams({
+        period,
+        tzOffset,
+      });
+      if (activeDateBounds) {
+        p.set('startDate', activeDateBounds.startDate);
+        p.set('endDate', activeDateBounds.endDate);
+      }
+      const res = await fetch(`/api/users/${id}?${p.toString()}`, { signal });
       const data = await res.json();
       if (data.success) {
         setAgent(data.data);
       }
     } catch {
-      // ignore
+      // ignore aborted/network errors
     } finally {
-      setIsLoadingProfile(false);
+      if (!signal?.aborted) {
+        setIsLoadingProfile(false);
+        setIsUpdatingStats(false);
+      }
     }
-  }, [id]);
+  }, [id, period, activeDateBounds]);
 
   useEffect(() => {
-    fetchProfile();
+    const controller = new AbortController();
+    queueMicrotask(() => {
+      void fetchProfile(controller.signal);
+    });
+    return () => controller.abort();
   }, [fetchProfile]);
 
   // Fetch Calls
-  const fetchCalls = useCallback(async () => {
+  const fetchCalls = useCallback(async (signal?: AbortSignal) => {
+    if (signal?.aborted) return;
     setIsLoadingCalls(true);
     try {
+      const tzOffset = String(-new Date().getTimezoneOffset());
       const p = new URLSearchParams({
         agentId: id,
         page: String(callPage),
         limit: '15',
+        period,
+        tzOffset,
       });
+      if (activeDateBounds) {
+        p.set('startDate', activeDateBounds.startDate);
+        p.set('endDate', activeDateBounds.endDate);
+      }
       if (callSearch) p.set('search', callSearch);
       if (callOutcome && callOutcome !== 'ALL') p.set('outcome', callOutcome);
 
-      const res = await fetch(`/api/call-records?${p.toString()}`);
+      const res = await fetch(`/api/call-records?${p.toString()}`, { signal });
       const data = await res.json();
-      if (data.success) {
+      if (!signal?.aborted && data.success) {
         setCalls(data.data.items || []);
         setCallTotalPages(data.data.totalPages || 1);
         setCallTotalCount(data.data.total || 0);
       }
+    } catch {
+      // ignore aborted/network errors
     } finally {
-      setIsLoadingCalls(false);
+      if (!signal?.aborted) {
+        setIsLoadingCalls(false);
+      }
     }
-  }, [id, callPage, callSearch, callOutcome]);
+  }, [id, callPage, callSearch, callOutcome, period, activeDateBounds]);
 
   useEffect(() => {
-    fetchCalls();
-  }, [fetchCalls]);
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      void fetchCalls(controller.signal);
+    }, callSearch ? 200 : 0);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [fetchCalls, callSearch]);
+
+  // Fetch Success Calls
+  const fetchSuccessCalls = useCallback(async (signal?: AbortSignal) => {
+    if (signal?.aborted) return;
+    setIsLoadingSuccessCalls(true);
+    try {
+      const tzOffset = String(-new Date().getTimezoneOffset());
+      const p = new URLSearchParams({
+        page: String(successPage),
+        limit: '15',
+        period,
+        tzOffset,
+      });
+      if (activeDateBounds) {
+        p.set('startDate', activeDateBounds.startDate);
+        p.set('endDate', activeDateBounds.endDate);
+      }
+      if (successSearch) p.set('search', successSearch);
+
+      const res = await fetch(`/api/users/${id}/success-calls?${p.toString()}`, { signal });
+      const data = await res.json();
+      if (!signal?.aborted && data.success) {
+        setSuccessCallsList(data.data.items || []);
+        setSuccessTotalPages(data.data.totalPages || 1);
+        setSuccessTotalCount(data.data.total || 0);
+      }
+    } catch {
+      // ignore aborted/network errors
+    } finally {
+      if (!signal?.aborted) {
+        setIsLoadingSuccessCalls(false);
+      }
+    }
+  }, [id, successPage, successSearch, period, activeDateBounds]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      void fetchSuccessCalls(controller.signal);
+    }, successSearch ? 200 : 0);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [fetchSuccessCalls, successSearch]);
 
   // Fetch Ledger
-  const fetchLedger = useCallback(async () => {
+  const fetchLedger = useCallback(async (signal?: AbortSignal) => {
+    if (signal?.aborted) return;
     setIsLoadingLedger(true);
     try {
       const p = new URLSearchParams({
         page: String(ledgerPage),
         limit: '15',
       });
-      const res = await fetch(`/api/users/${id}/ledger?${p.toString()}`);
+      const res = await fetch(`/api/users/${id}/ledger?${p.toString()}`, { signal });
       const data = await res.json();
-      if (data.success) {
+      if (!signal?.aborted && data.success) {
         setLedger(data.data.items || []);
         setLedgerTotalPages(data.data.totalPages || 1);
         setLedgerTotalCount(data.data.total || 0);
       }
+    } catch {
+      // ignore aborted/network errors
     } finally {
-      setIsLoadingLedger(false);
+      if (!signal?.aborted) {
+        setIsLoadingLedger(false);
+      }
     }
   }, [id, ledgerPage]);
 
   useEffect(() => {
-    fetchLedger();
+    const controller = new AbortController();
+    queueMicrotask(() => {
+      void fetchLedger(controller.signal);
+    });
+    return () => controller.abort();
   }, [fetchLedger]);
 
   // Fetch Claims
-  const fetchClaims = useCallback(async () => {
+  const fetchClaims = useCallback(async (signal?: AbortSignal) => {
+    if (signal?.aborted) return;
     setIsLoadingClaims(true);
     try {
       const p = new URLSearchParams({
@@ -206,20 +439,28 @@ export default function AgentDetailsPage({ params }: { params: Promise<{ id: str
         page: String(claimPage),
         limit: '15',
       });
-      const res = await fetch(`/api/claims?${p.toString()}`);
+      const res = await fetch(`/api/claims?${p.toString()}`, { signal });
       const data = await res.json();
-      if (data.success) {
+      if (!signal?.aborted && data.success) {
         setClaims(data.data.items || []);
         setClaimTotalPages(data.data.totalPages || 1);
         setClaimTotalCount(data.data.total || 0);
       }
+    } catch {
+      // ignore aborted/network errors
     } finally {
-      setIsLoadingClaims(false);
+      if (!signal?.aborted) {
+        setIsLoadingClaims(false);
+      }
     }
   }, [id, claimPage]);
 
   useEffect(() => {
-    fetchClaims();
+    const controller = new AbortController();
+    queueMicrotask(() => {
+      void fetchClaims(controller.signal);
+    });
+    return () => controller.abort();
   }, [fetchClaims]);
 
   if (isLoadingProfile) {
@@ -261,6 +502,41 @@ export default function AgentDetailsPage({ params }: { params: Promise<{ id: str
     notInterested: 0,
     noAnswer: 0,
     conversionRate: 0,
+  };
+
+  const [selYear, selMonthNum] = selectedMonth.split('-').map(Number);
+  const selectedMonthDate = selYear && selMonthNum ? new Date(selYear, selMonthNum - 1, 1) : new Date();
+  const [selDayYear, selDayMonth, selDayNum] = selectedDate.split('-').map(Number);
+  const selectedDayDate =
+    selDayYear && selDayMonth && selDayNum
+      ? new Date(selDayYear, selDayMonth - 1, selDayNum)
+      : new Date();
+  const activeWeekRef = addWeeks(new Date(), weekOffset);
+  const weekStart = startOfWeek(activeWeekRef, { weekStartsOn: 1 });
+  const weekEnd = endOfWeek(activeWeekRef, { weekStartsOn: 1 });
+
+  const isCurrentMonth = selectedMonth === currentMonthStr;
+  const isToday = selectedDate === todayDateStr;
+  const isCurrentWeek = weekOffset === 0;
+
+  const periodDescription: Record<TimePeriod, string> = {
+    all: 'All Time (Lifetime)',
+    daily: isToday
+      ? `Daily · Today (${format(selectedDayDate, 'dd MMM yyyy')})`
+      : `Daily · ${format(selectedDayDate, 'dd MMM yyyy')}`,
+    weekly: isCurrentWeek
+      ? `Weekly · This Week (${format(weekStart, 'dd MMM')} – ${format(weekEnd, 'dd MMM yyyy')})`
+      : `Weekly · ${format(weekStart, 'dd MMM')} – ${format(weekEnd, 'dd MMM yyyy')}`,
+    monthly: isCurrentMonth
+      ? `Monthly · This Month (${format(selectedMonthDate, 'MMMM yyyy')})`
+      : `Monthly · ${format(selectedMonthDate, 'MMMM yyyy')}`,
+  };
+
+  const periodShortSubtitle: Record<TimePeriod, string> = {
+    all: 'All time',
+    daily: isToday ? 'Today' : format(selectedDayDate, 'dd MMM yyyy'),
+    weekly: isCurrentWeek ? 'This week' : `${format(weekStart, 'dd MMM')}–${format(weekEnd, 'dd MMM')}`,
+    monthly: isCurrentMonth ? 'This month' : format(selectedMonthDate, 'MMM yyyy'),
   };
 
   return (
@@ -317,8 +593,209 @@ export default function AgentDetailsPage({ params }: { params: Promise<{ id: str
         </div>
       </div>
 
+      {/* ── Success Calls & Call Performance Period Filter Bar ── */}
+      <div className="flex flex-col gap-3 rounded-xl border bg-muted/25 px-4 py-3">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="flex items-center gap-2 text-xs">
+            <CalendarDays className="h-4 w-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+            <span className="font-semibold text-foreground">Success Calls &amp; Call Filter:</span>
+            <span className="text-muted-foreground">{periodDescription[period]}</span>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            <Tabs
+              value={period}
+              onValueChange={(val) => handlePeriodChange(val as TimePeriod)}
+              className="w-full sm:w-auto"
+            >
+              <TabsList className="w-full sm:w-auto grid grid-cols-4 sm:inline-flex">
+                {PERIOD_OPTIONS.map((opt) => {
+                  const isCustomPastSelection =
+                    (opt.value === 'monthly' && !isCurrentMonth) ||
+                    (opt.value === 'weekly' && !isCurrentWeek) ||
+                    (opt.value === 'daily' && !isToday);
+                  const count =
+                    period === opt.value && isCustomPastSelection
+                      ? callStats.successCalls
+                      : callStats.successCallsByPeriod?.[opt.value];
+                  return (
+                    <TabsTrigger
+                      key={opt.value}
+                      value={opt.value}
+                      className="text-xs px-3 gap-1.5"
+                      id={`agent-period-filter-${opt.value}`}
+                    >
+                      <span>{opt.label}</span>
+                      {typeof count === 'number' && (
+                        <span className="rounded-full bg-emerald-500/15 px-1.5 py-0.2 font-mono text-[10px] font-semibold text-emerald-700 dark:text-emerald-300">
+                          {count}
+                        </span>
+                      )}
+                    </TabsTrigger>
+                  );
+                })}
+              </TabsList>
+            </Tabs>
+
+            {/* Quick Month Jump even from All Time, or full navigator for Monthly / Weekly / Daily */}
+            {period === 'all' && (
+              <div className="flex items-center gap-1.5">
+                <Input
+                  type="month"
+                  value=""
+                  max={currentMonthStr}
+                  aria-label="Filter by specific month"
+                  title="Pick any previous month to view its data"
+                  onChange={(e) => {
+                    if (e.target.value) handleMonthChange(e.target.value);
+                  }}
+                  className="h-8 w-36 text-xs bg-background"
+                  id="agent-quick-month-picker"
+                />
+              </div>
+            )}
+
+            {period === 'monthly' && (
+              <div className="flex items-center gap-1">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-8 w-8 p-0"
+                  title="Previous Month"
+                  onClick={() => stepSelectedMonth(-1)}
+                >
+                  <ChevronLeft className="h-4 w-4" />
+                </Button>
+                <Input
+                  type="month"
+                  value={selectedMonth}
+                  max={currentMonthStr}
+                  onChange={(e) => handleMonthChange(e.target.value)}
+                  className="h-8 w-40 text-xs bg-background font-medium"
+                  id="agent-month-picker"
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-8 w-8 p-0"
+                  title="Next Month"
+                  disabled={isCurrentMonth}
+                  onClick={() => stepSelectedMonth(1)}
+                >
+                  <ChevronRight className="h-4 w-4" />
+                </Button>
+                {!isCurrentMonth && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-8 text-xs px-2 text-emerald-700 dark:text-emerald-300"
+                    onClick={() => handleMonthChange(currentMonthStr)}
+                  >
+                    <RotateCcw className="h-3 w-3 mr-1" />
+                    This Month
+                  </Button>
+                )}
+              </div>
+            )}
+
+            {period === 'weekly' && (
+              <div className="flex items-center gap-1">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-8 w-8 p-0"
+                  title="Previous Week"
+                  onClick={() => stepSelectedWeek(-1)}
+                >
+                  <ChevronLeft className="h-4 w-4" />
+                </Button>
+                <div className="h-8 px-3 rounded-md border bg-background flex items-center text-xs font-medium whitespace-nowrap">
+                  {format(weekStart, 'dd MMM')} – {format(weekEnd, 'dd MMM yyyy')}
+                </div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-8 w-8 p-0"
+                  title="Next Week"
+                  disabled={isCurrentWeek}
+                  onClick={() => stepSelectedWeek(1)}
+                >
+                  <ChevronRight className="h-4 w-4" />
+                </Button>
+                {!isCurrentWeek && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-8 text-xs px-2 text-emerald-700 dark:text-emerald-300"
+                    onClick={() => {
+                      triggerRangeRefresh();
+                      setWeekOffset(0);
+                    }}
+                  >
+                    <RotateCcw className="h-3 w-3 mr-1" />
+                    This Week
+                  </Button>
+                )}
+              </div>
+            )}
+
+            {period === 'daily' && (
+              <div className="flex items-center gap-1">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-8 w-8 p-0"
+                  title="Previous Day"
+                  onClick={() => stepSelectedDate(-1)}
+                >
+                  <ChevronLeft className="h-4 w-4" />
+                </Button>
+                <Input
+                  type="date"
+                  value={selectedDate}
+                  max={todayDateStr}
+                  onChange={(e) => handleDateChange(e.target.value)}
+                  className="h-8 w-36 text-xs bg-background font-medium"
+                  id="agent-date-picker"
+                />
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-8 w-8 p-0"
+                  title="Next Day"
+                  disabled={isToday}
+                  onClick={() => stepSelectedDate(1)}
+                >
+                  <ChevronRight className="h-4 w-4" />
+                </Button>
+                {!isToday && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="h-8 text-xs px-2 text-emerald-700 dark:text-emerald-300"
+                    onClick={() => handleDateChange(todayDateStr)}
+                  >
+                    <RotateCcw className="h-3 w-3 mr-1" />
+                    Today
+                  </Button>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
       {/* ── Top Performance & Financial KPI Statistics ── */}
-      <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+      <div className={`grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 transition-opacity ${isUpdatingStats ? 'opacity-70' : 'opacity-100'}`}>
         {/* Total Calls */}
         <Card>
           <CardHeader className="p-3.5 pb-1 flex flex-row items-center justify-between space-y-0">
@@ -327,19 +804,30 @@ export default function AgentDetailsPage({ params }: { params: Promise<{ id: str
           </CardHeader>
           <CardContent className="p-3.5 pt-0">
             <div className="text-2xl font-bold font-mono">{callStats.total}</div>
-            <p className="text-[10px] text-muted-foreground mt-0.5">All logged calls</p>
+            <p className="text-[10px] text-muted-foreground mt-0.5">
+              {period === 'all' ? 'All logged calls' : `Logged ${periodShortSubtitle[period].toLowerCase()}`}
+            </p>
           </CardContent>
         </Card>
 
         {/* Successful Calls */}
-        <Card className="bg-emerald-500/5 border-emerald-500/20">
+        <Card
+          className="bg-emerald-500/5 border-emerald-500/25 cursor-pointer hover:bg-emerald-500/10 transition-colors"
+          onClick={() => setActiveTab('success_calls')}
+          title="Click to view matched Success Calls"
+        >
           <CardHeader className="p-3.5 pb-1 flex flex-row items-center justify-between space-y-0">
             <CardTitle className="text-xs font-medium text-emerald-800 dark:text-emerald-300">Success Calls</CardTitle>
             <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />
           </CardHeader>
           <CardContent className="p-3.5 pt-0">
-            <div className="text-2xl font-bold font-mono text-emerald-600 dark:text-emerald-400">
-              {callStats.successCalls}
+            <div className="flex items-baseline justify-between gap-2">
+              <div className="text-2xl font-bold font-mono text-emerald-600 dark:text-emerald-400">
+                {callStats.successCalls}
+              </div>
+              <Badge variant="outline" className="text-[10px] px-1.5 py-0 border-emerald-500/30 text-emerald-700 dark:text-emerald-300">
+                {periodShortSubtitle[period]}
+              </Badge>
             </div>
             <p className="text-[10px] text-muted-foreground mt-0.5">
               {callStats.conversionRate}% conversion rate
@@ -403,11 +891,15 @@ export default function AgentDetailsPage({ params }: { params: Promise<{ id: str
       </div>
 
       {/* ── Main Tabbed Content ── */}
-      <Tabs defaultValue="calls" className="space-y-4">
-        <TabsList className="bg-muted/60 p-1">
+      <Tabs value={activeTab} onValueChange={(val) => setActiveTab(String(val))} className="space-y-4">
+        <TabsList className="bg-muted/60 p-1 flex-wrap h-auto">
           <TabsTrigger value="calls" className="text-xs">
             <Headphones className="h-3.5 w-3.5 mr-1.5" />
             Call Records ({callTotalCount})
+          </TabsTrigger>
+          <TabsTrigger value="success_calls" className="text-xs">
+            <CheckCircle2 className="h-3.5 w-3.5 mr-1.5 text-emerald-600 dark:text-emerald-400" />
+            Success Calls ({successTotalCount})
           </TabsTrigger>
           <TabsTrigger value="ledger" className="text-xs">
             <Wallet className="h-3.5 w-3.5 mr-1.5" />
@@ -436,6 +928,39 @@ export default function AgentDetailsPage({ params }: { params: Promise<{ id: str
               />
             </div>
             <Select
+              value={period}
+              onValueChange={(val) => handlePeriodChange((val as TimePeriod) ?? 'all')}
+            >
+              <SelectTrigger className="w-36 h-9 text-xs">
+                <SelectValue placeholder="Time Period" />
+              </SelectTrigger>
+              <SelectContent>
+                {PERIOD_OPTIONS.map((opt) => (
+                  <SelectItem key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            {period === 'monthly' && (
+              <Input
+                type="month"
+                value={selectedMonth}
+                max={currentMonthStr}
+                onChange={(e) => handleMonthChange(e.target.value)}
+                className="w-40 h-9 text-xs"
+              />
+            )}
+            {period === 'daily' && (
+              <Input
+                type="date"
+                value={selectedDate}
+                max={todayDateStr}
+                onChange={(e) => handleDateChange(e.target.value)}
+                className="w-36 h-9 text-xs"
+              />
+            )}
+            <Select
               value={callOutcome}
               onValueChange={(val) => { setCallOutcome(val ?? 'ALL'); setCallPage(1); }}
             >
@@ -451,12 +976,19 @@ export default function AgentDetailsPage({ params }: { params: Promise<{ id: str
               </SelectContent>
             </Select>
 
-            {(callSearch || callOutcome !== 'ALL') && (
+            {(callSearch || callOutcome !== 'ALL' || period !== 'all') && (
               <Button
                 variant="ghost"
                 size="sm"
                 className="text-xs h-9"
-                onClick={() => { setCallSearch(''); setCallOutcome('ALL'); setCallPage(1); }}
+                onClick={() => {
+                  setCallSearch('');
+                  setCallOutcome('ALL');
+                  setSelectedMonth(currentMonthStr);
+                  setSelectedDate(todayDateStr);
+                  setWeekOffset(0);
+                  handlePeriodChange('all');
+                }}
               >
                 Reset
               </Button>
@@ -469,7 +1001,7 @@ export default function AgentDetailsPage({ params }: { params: Promise<{ id: str
             </div>
           ) : calls.length === 0 ? (
             <div className="border border-dashed rounded-xl p-12 text-center text-sm text-muted-foreground">
-              No call records found for this agent matching the criteria.
+              No call records found for this agent matching the selected period and criteria.
             </div>
           ) : (
             <div className="border rounded-lg overflow-hidden bg-card">
@@ -525,6 +1057,154 @@ export default function AgentDetailsPage({ params }: { params: Promise<{ id: str
                   pageSize={15}
                   onPageChange={setCallPage}
                   itemName="calls"
+                />
+              </div>
+            </div>
+          )}
+        </TabsContent>
+
+        {/* ── Success Calls Tab ── */}
+        <TabsContent value="success_calls" className="space-y-4 mt-2">
+          <div className="flex flex-wrap items-center gap-3">
+            <div className="relative flex-1 min-w-[200px] max-w-sm">
+              <Search className="absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-muted-foreground" />
+              <Input
+                placeholder="Search by student name or mobile..."
+                value={successSearch}
+                onChange={(e) => { setSuccessSearch(e.target.value); setSuccessPage(1); }}
+                className="pl-8 h-9 text-xs"
+              />
+            </div>
+            <Select
+              value={period}
+              onValueChange={(val) => handlePeriodChange((val as TimePeriod) ?? 'all')}
+            >
+              <SelectTrigger className="w-36 h-9 text-xs">
+                <SelectValue placeholder="Time Period" />
+              </SelectTrigger>
+              <SelectContent>
+                {PERIOD_OPTIONS.map((opt) => (
+                  <SelectItem key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+            {period === 'monthly' && (
+              <Input
+                type="month"
+                value={selectedMonth}
+                max={currentMonthStr}
+                onChange={(e) => handleMonthChange(e.target.value)}
+                className="w-40 h-9 text-xs"
+              />
+            )}
+            {period === 'daily' && (
+              <Input
+                type="date"
+                value={selectedDate}
+                max={todayDateStr}
+                onChange={(e) => handleDateChange(e.target.value)}
+                className="w-36 h-9 text-xs"
+              />
+            )}
+
+            {(successSearch || period !== 'all') && (
+              <Button
+                variant="ghost"
+                size="sm"
+                className="text-xs h-9"
+                onClick={() => {
+                  setSuccessSearch('');
+                  setSelectedMonth(currentMonthStr);
+                  setSelectedDate(todayDateStr);
+                  setWeekOffset(0);
+                  handlePeriodChange('all');
+                }}
+              >
+                Reset
+              </Button>
+            )}
+          </div>
+
+          {isLoadingSuccessCalls ? (
+            <div className="space-y-2">
+              {[...Array(5)].map((_, i) => <Skeleton key={i} className="h-12 rounded-lg" />)}
+            </div>
+          ) : successCallsList.length === 0 ? (
+            <div className="border border-dashed rounded-xl p-12 text-center text-sm text-muted-foreground">
+              No matched success calls found for {periodDescription[period].toLowerCase()}.
+            </div>
+          ) : (
+            <div className="border rounded-lg overflow-hidden bg-card">
+              <Table>
+                <TableHeader>
+                  <TableRow className="bg-muted/40 hover:bg-muted/40">
+                    <TableHead className="font-semibold">Student</TableHead>
+                    <TableHead className="font-semibold">Mobile Number</TableHead>
+                    <TableHead className="font-semibold">Grade</TableHead>
+                    <TableHead className="font-semibold">Matched Call Outcome</TableHead>
+                    <TableHead className="text-right font-semibold">Credit Points</TableHead>
+                    <TableHead className="text-right font-semibold pr-4">Registered Date</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {successCallsList.map((item) => {
+                    const badge = item.callOutcome
+                      ? OUTCOME_BADGES[item.callOutcome] || { label: item.callOutcome, variant: 'outline' as const }
+                      : null;
+                    return (
+                      <TableRow key={item._id} className="hover:bg-muted/20">
+                        <TableCell className="text-xs font-medium">
+                          <div className="flex items-center gap-2">
+                            <span>{item.studentName}</span>
+                            {item.medium && (
+                              <Badge variant="secondary" className="text-[10px] capitalize px-1.5 py-0">
+                                {item.medium}
+                              </Badge>
+                            )}
+                          </div>
+                        </TableCell>
+                        <TableCell className="font-mono text-xs font-medium">
+                          {item.mobileNumber}
+                        </TableCell>
+                        <TableCell>
+                          <Badge variant="outline" className="text-xs capitalize">
+                            {GRADE_OPTIONS.find((g) => g.value === item.grade)?.label || item.grade}
+                          </Badge>
+                        </TableCell>
+                        <TableCell>
+                          {badge ? (
+                            <Badge variant={badge.variant} className="text-xs capitalize">
+                              {badge.label}
+                            </Badge>
+                          ) : (
+                            <span className="text-xs text-muted-foreground">Matched Registration</span>
+                          )}
+                        </TableCell>
+                        <TableCell className="text-right">
+                          <Badge variant="secondary" className="font-mono text-xs gap-1 text-emerald-700 dark:text-emerald-300 bg-emerald-500/10">
+                            <Award className="h-3 w-3" />
+                            +{item.pointsAwarded} pts
+                          </Badge>
+                        </TableCell>
+                        <TableCell className="text-right text-muted-foreground text-xs pr-4">
+                          {item.registeredAt ? format(new Date(item.registeredAt), 'dd MMM yyyy, HH:mm') : '—'}
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
+                </TableBody>
+              </Table>
+
+              <div className="border-t bg-muted/10 px-4">
+                <DataTablePagination
+                  page={successPage}
+                  totalPages={successTotalPages}
+                  totalItems={successTotalCount}
+                  pageSize={15}
+                  onPageChange={setSuccessPage}
+                  itemName="success calls"
                 />
               </div>
             </div>
@@ -892,7 +1572,7 @@ function AgentPagePayoutDialog({
           </div>
 
           <p className="text-[11px] text-muted-foreground leading-relaxed">
-            * This payment will immediately deduct from the agent's remaining balance and create a paid record in claims history.
+            * This payment will immediately deduct from the agent&apos;s remaining balance and create a paid record in claims history.
           </p>
         </div>
 
